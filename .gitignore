@@ -3,3 +3,11 @@ instance/
 __pycache__/
 *.log
 .env
+*.pyc
+backend/deploy/
+backend/wheelhouse/
+backend/pip.pyz
+*.pem
+*.key
+*.sqlite*
+*.zip
