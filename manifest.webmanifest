@@ -1,0 +1,1 @@
+{"name": "D506 Smart Service อุดรธานี", "short_name": "D506 Service", "lang": "th", "start_url": "./", "scope": "./", "display": "standalone", "background_color": "#f1f7f7", "theme_color": "#087f78", "icons": [{"src": "./assets/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"}]}
