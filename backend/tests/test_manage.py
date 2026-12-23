@@ -4,9 +4,9 @@ import io
 import unittest
 from unittest import mock
 
-import configure
-import test_service
+import test_service  # also puts backend/ on the import path
 from test_service import Connection, TEST_PASSWORD
+import configure
 
 
 class ManageTests(test_service.ServiceTests):
