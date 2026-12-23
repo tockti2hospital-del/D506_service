@@ -34,7 +34,7 @@ def write_config(config):
 
 def ask_password():
     password = getpass.getpass('ตั้งรหัสผ่านเจ้าหน้าที่อย่างน้อย 12 ตัวอักษร (พิมพ์แล้วจะไม่แสดง): ')
-    if not 12 <= len(password) <= 128 or password != getpass.getpass('พิมพ์รหัสผ่านเดิมอีกครั้งเพื่อยืนยัน: '):
+    if not 12 <= len(password) <= 128 or password != getpass.getpass('พิมพ์รหัสผ่านใหม่อีกครั้งเพื่อยืนยัน: '):
         raise ValueError('รหัสผ่านไม่ตรงกัน หรือความยาวไม่อยู่ระหว่าง 12–128 ตัวอักษร ยังไม่ได้เปลี่ยนอะไร')
     return password
 
