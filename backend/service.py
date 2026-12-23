@@ -36,6 +36,13 @@ TRANSITIONS = {
     'more': {'prov': ('province',), 'it': ('it',), 'cancel': ('province',)},
     'done': {}, 'cancel': {},
 }
+ROLES = ('province', 'it', 'admin')
+APPLICANT_FIELDS = (
+    ('first_name', 'ชื่อ', 100), ('last_name', 'นามสกุล', 100),
+    ('citizen_id', 'เลขบัตรประชาชน', 13), ('position', 'ตำแหน่ง', 150),
+    ('phone', 'เบอร์โทรศัพท์', 20), ('email', 'อีเมล', 254), ('facility_code', 'หน่วยบริการ', 20))
+EDIT_LABELS = {**{key: label for key, label, _ in APPLICANT_FIELDS},
+               'request_type': 'ประเภทคำขอ', 'change_details': 'รายละเอียดการแก้ไข'}
 
 
 def password_hash(password):
@@ -160,6 +167,17 @@ def create_app(settings=None, connection_factory=None):
         finally:
             conn.close()
 
+    @contextmanager
+    def transaction():
+        with database() as conn:
+            try:
+                with conn.cursor() as cursor:
+                    yield conn, cursor
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
     def query(sql, params=(), one=False):
         with database() as conn:
             with conn.cursor() as cursor:
@@ -183,10 +201,42 @@ def create_app(settings=None, connection_factory=None):
             raise ApiError(f'กรุณาตรวจสอบ{label} (ไม่เกิน {maximum} ตัวอักษร)')
         return value
 
+    def valid_email(value):
+        if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', value):
+            raise ApiError('กรุณาตรวจสอบอีเมล')
+        return value
+
+    def applicant_fields(data, current=None):
+        """Validate a request. Staff edits pass the stored row: a blank citizen ID keeps the stored one."""
+        if current is not None and data.get('citizen_id', '') == '':
+            data = {**data, 'citizen_id': current['citizen_id']}
+        fields = {key: text(data.get(key), label, size) for key, label, size in APPLICANT_FIELDS}
+        kind, district = data.get('request_type'), data.get('district_id')
+        if type(district) is not int or district < 1 or kind not in TYPES:
+            raise ApiError('กรุณาตรวจสอบอำเภอและประเภทคำขอ')
+        if not valid_citizen_id(fields['citizen_id']):
+            raise ApiError('กรุณาตรวจสอบเลขบัตรประชาชน 13 หลัก')
+        if not re.fullmatch(r'0[0-9]{8,9}', fields['phone']):
+            raise ApiError('กรุณาตรวจสอบหมายเลขโทรศัพท์ 9–10 หลัก')
+        valid_email(fields['email'])
+        details = text(data.get('change_details', ''), 'รายละเอียดการแก้ไข', 1000, required=kind != 'new_account')
+        fields.update(request_type=kind, change_details=details or None)
+        return fields, district
+
+    def require_facility(cursor, code, district):
+        cursor.execute('SELECT f.code FROM d506svc_facilities f '
+                       'JOIN d506svc_districts d ON d.id=f.district_id '
+                       'WHERE f.code=%s AND f.district_id=%s AND f.is_active=1 FOR UPDATE', (code, district))
+        if not cursor.fetchone():
+            raise ApiError('หน่วยบริการไม่ตรงกับอำเภอ หรือไม่ได้เปิดใช้งาน')
+
     def csrf_token():
         if 'csrf' not in session:
             session['csrf'] = secrets.token_urlsafe(32)
         return session['csrf']
+
+    def password_stamp(stored):
+        return hmac.new(cfg['secret_key'].encode(), stored.encode(), hashlib.sha256).hexdigest()
 
     def current_staff():
         if 'staff' in g:
@@ -194,8 +244,11 @@ def create_app(settings=None, connection_factory=None):
         g.staff = None
         staff_id = session.get('staff_id')
         if isinstance(staff_id, int):
-            g.staff = query('SELECT id, display_name, email, role FROM d506svc_staff WHERE id=%s AND is_active=1',
-                            (staff_id,), one=True)
+            row = query('SELECT id,display_name,email,role,password_hash FROM d506svc_staff WHERE id=%s AND is_active=1',
+                        (staff_id,), one=True)
+            # A password reset signs out every session opened with the old password.
+            if row and hmac.compare_digest(password_stamp(row.pop('password_hash')), session.get('password_stamp', '')):
+                g.staff = row
         return g.staff
 
     def staff_required(fn):
@@ -205,6 +258,32 @@ def create_app(settings=None, connection_factory=None):
                 raise ApiError('กรุณาเข้าสู่ระบบเจ้าหน้าที่', 401)
             return fn(*args, **kwargs)
         return wrapped
+
+    def roles_required(*roles):
+        def decorate(fn):
+            @wraps(fn)
+            @staff_required
+            def wrapped(*args, **kwargs):
+                if current_staff()['role'] not in roles:
+                    raise ApiError('บัญชีนี้ไม่มีสิทธิ์จัดการข้อมูลส่วนนี้', 403)
+                return fn(*args, **kwargs)
+            return wrapped
+        return decorate
+
+    def audit(action, target):
+        # No applicant data: only what was changed and by which staff id.
+        app.logger.warning('audit action=%s target=%s staff_id=%s', action, target, current_staff()['id'])
+
+    def page_number():
+        value = request.args.get('page', '1')
+        if not re.fullmatch(r'[0-9]{1,6}', value) or int(value) < 1:
+            raise ApiError('หมายเลขหน้าไม่ถูกต้อง')
+        return int(value)
+
+    def boolean(value, label):
+        if type(value) is not bool:
+            raise ApiError(f'กรุณาตรวจสอบ{label}')
+        return value
 
     def rate(category, count, seconds):
         if app.config['RATE_LIMIT_ENABLED'] and not limiter.allow(
@@ -352,31 +431,13 @@ def create_app(settings=None, connection_factory=None):
     def submit():
         rate('submit', 30, 900)
         data = payload()
-        fields = {key: text(data.get(key), label, size) for key, label, size in (
-            ('first_name', 'ชื่อ', 100), ('last_name', 'นามสกุล', 100),
-            ('citizen_id', 'เลขบัตรประชาชน', 13), ('position', 'ตำแหน่ง', 150),
-            ('phone', 'เบอร์โทรศัพท์', 20), ('email', 'อีเมล', 254), ('facility_code', 'หน่วยบริการ', 20))}
-        kind = data.get('request_type')
-        district = data.get('district_id')
-        if type(district) is not int or district < 1 or kind not in TYPES:
-            raise ApiError('กรุณาตรวจสอบอำเภอและประเภทคำขอ')
-        if not valid_citizen_id(fields['citizen_id']):
-            raise ApiError('กรุณาตรวจสอบเลขบัตรประชาชน 13 หลัก')
-        if not re.fullmatch(r'0[0-9]{8,9}', fields['phone']):
-            raise ApiError('กรุณาตรวจสอบหมายเลขโทรศัพท์ 9–10 หลัก')
-        if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', fields['email']):
-            raise ApiError('กรุณาตรวจสอบอีเมล')
-        details = text(data.get('change_details', ''), 'รายละเอียดการแก้ไข', 1000, required=kind != 'new_account')
+        fields, district = applicant_fields(data)
+        kind, details = fields['request_type'], fields['change_details']
         stamp = now_utc()
         with database() as conn:
             try:
                 with conn.cursor() as cursor:
-                    cursor.execute('SELECT f.code FROM d506svc_facilities f '
-                                   'JOIN d506svc_districts d ON d.id=f.district_id '
-                                   'WHERE f.code=%s AND f.district_id=%s AND f.is_active=1 FOR UPDATE',
-                                   (fields['facility_code'], district))
-                    if not cursor.fetchone():
-                        raise ApiError('หน่วยบริการไม่ตรงกับอำเภอ หรือไม่ได้เปิดใช้งาน')
+                    require_facility(cursor, fields['facility_code'], district)
                 due = workday_deadline(stamp, days_from_settings(conn, 'province_sla_business_days'), cfg.get('holidays', []))
                 token = secrets.token_urlsafe(32)
                 request_no = 'D506-' + stamp.strftime('%Y%m%d') + '-' + secrets.token_hex(6).upper()
@@ -387,7 +448,7 @@ def create_app(settings=None, connection_factory=None):
                                    'VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',
                                    (request_no, hashlib.sha256(token.encode()).hexdigest(), fields['facility_code'], kind,
                                     fields['first_name'], fields['last_name'], fields['citizen_id'], fields['position'],
-                                    fields['phone'], fields['email'], details or None, 'new', stamp, due, stamp))
+                                    fields['phone'], fields['email'], details, 'new', stamp, due, stamp))
                     insert_history(cursor, cursor.lastrowid, None, 'new', None, 'รับคำขอเข้าระบบแล้ว', 'applicant', stamp)
                 conn.commit()
             except Exception:
@@ -424,6 +485,7 @@ def create_app(settings=None, connection_factory=None):
             raise ApiError('อีเมลหรือรหัสผ่านไม่ถูกต้อง', 401)
         session.clear()
         session['staff_id'] = user['id']
+        session['password_stamp'] = password_stamp(user['password_hash'])
         session.permanent = True
         g.pop('staff', None)
         return response({'staff': current_staff(), 'csrf_token': csrf_token()})
@@ -444,10 +506,7 @@ def create_app(settings=None, connection_factory=None):
                 raise ApiError('สถานะไม่ถูกต้อง')
             where += ' AND r.status=%s'
             params.append(status)
-        page_text = request.args.get('page', '1')
-        if not re.fullmatch(r'[0-9]{1,6}', page_text) or int(page_text) < 1:
-            raise ApiError('หมายเลขหน้าไม่ถูกต้อง')
-        page, size = int(page_text), 50
+        page, size = page_number(), 50
         total = query('SELECT COUNT(*) AS n FROM d506svc_requests r WHERE ' + where, params, one=True)['n']
         rows = query('SELECT r.id,r.request_no,r.first_name,r.last_name,r.request_type,r.status,r.submitted_at,'
                      'r.province_due_at,r.it_due_at,r.forwarded_to_it_at,r.assigned_staff_id,f.name AS facility_name '
@@ -474,6 +533,8 @@ def create_app(settings=None, connection_factory=None):
     @staff_required
     def detail(request_id):
         row = get_record(request_id)
+        unit = query('SELECT name,district_id FROM d506svc_facilities WHERE code=%s', (row['facility_code'],), one=True)
+        row.update(facility_name=unit['name'] if unit else None, district_id=unit['district_id'] if unit else None)
         row['citizen_id_masked'] = '•••••••••' + row.pop('citizen_id')[-4:]
         row.pop('tracking_token_hash', None)
         history = query('SELECT h.from_status,h.to_status,h.note,h.visibility,h.created_at,s.display_name AS actor '
@@ -481,7 +542,44 @@ def create_app(settings=None, connection_factory=None):
                         'WHERE h.request_id=%s ORDER BY h.id', (request_id,))
         role = current_staff()['role']
         actions = [target for target, roles in TRANSITIONS[row['status']].items() if role == 'admin' or role in roles]
-        return response({'request': row, 'history': history, 'actions': actions})
+        return response({'request': row, 'history': history, 'actions': actions,
+                         'can_edit': can_edit(current_staff(), row), 'can_delete': role == 'admin'})
+
+    def can_edit(staff, row):
+        return staff['role'] == 'admin' or (staff['role'] == 'province' and row['status'] not in ('done', 'cancel'))
+
+    @app.put('/api/staff/requests/<int:request_id>')
+    @roles_required('province', 'admin')
+    def request_update(request_id):
+        data = payload()
+        with transaction() as (conn, cursor):
+            row = get_record(request_id, conn, lock=True)
+            if not can_edit(current_staff(), row):
+                raise ApiError('คำขอนี้ปิดแล้ว ให้ผู้ดูแลระบบเป็นผู้แก้ไข', 403)
+            if data.get('expected_updated_at') != serialize(row['updated_at']):
+                raise ApiError('คำขอนี้ถูกแก้ไขโดยเจ้าหน้าที่อีกคน กรุณาโหลดรายการใหม่', 409)
+            fields, district = applicant_fields(data, row)
+            changed = [key for key, value in fields.items() if (row[key] or None) != value]
+            if 'facility_code' in changed:
+                require_facility(cursor, fields['facility_code'], district)
+            if changed:
+                # Always move the timestamp forward, so a second editor in the same second is still detected.
+                stamp = max(now_utc(), row['updated_at'] + timedelta(seconds=1))
+                cursor.execute('UPDATE d506svc_requests SET ' + ','.join('`' + key + '`=%s' for key in changed)
+                               + ',updated_at=%s WHERE id=%s', [fields[key] for key in changed] + [stamp, request_id])
+                insert_history(cursor, request_id, row['status'], row['status'], current_staff()['id'],
+                               'แก้ไขข้อมูลคำขอ: ' + ', '.join(EDIT_LABELS[key] for key in changed), 'internal', stamp)
+        return response({'changed': changed})
+
+    @app.delete('/api/staff/requests/<int:request_id>')
+    @roles_required('admin')
+    def request_delete(request_id):
+        with transaction() as (conn, cursor):
+            row = get_record(request_id, conn, lock=True)
+            cursor.execute('DELETE FROM d506svc_request_history WHERE request_id=%s', (request_id,))
+            cursor.execute('DELETE FROM d506svc_requests WHERE id=%s', (request_id,))
+        audit('request_delete', row['request_no'])
+        return response({'deleted': row['request_no']})
 
     @app.post('/api/staff/requests/<int:request_id>/identity')
     @staff_required
@@ -544,5 +642,173 @@ def create_app(settings=None, connection_factory=None):
                 conn.rollback()
                 raise
         return response({'status': target})
+
+    def facility_fields(data):
+        fields = {'name': text(data.get('name'), 'ชื่อหน่วยบริการ', 255),
+                  'facility_type': text(data.get('facility_type'), 'ประเภทสถานพยาบาล', 100),
+                  'district_id': data.get('district_id'), 'is_active': int(boolean(data.get('is_active'), 'สถานะการใช้งาน'))}
+        if type(fields['district_id']) is not int:
+            raise ApiError('กรุณาเลือกอำเภอ')
+        return fields
+
+    def require_district(cursor, district):
+        cursor.execute('SELECT id FROM d506svc_districts WHERE id=%s', (district,))
+        if not cursor.fetchone():
+            raise ApiError('กรุณาเลือกอำเภอ')
+
+    def lock_row(cursor, table, key, value, message):
+        cursor.execute(f'SELECT * FROM {table} WHERE {key}=%s FOR UPDATE', (value,))
+        row = cursor.fetchone()
+        if not row:
+            raise ApiError(message, 404)
+        return row
+
+    @app.get('/api/staff/facilities')
+    @roles_required('admin')
+    def facility_list():
+        where, params = '1=1', []
+        district, search = request.args.get('district_id', ''), request.args.get('q', '').strip()
+        if district:
+            if not re.fullmatch(r'[0-9]{1,5}', district):
+                raise ApiError('กรุณาเลือกอำเภอ')
+            where += ' AND f.district_id=%s'
+            params.append(int(district))
+        if search:
+            pattern = '%' + re.sub(r'([!%_])', r'!\1', search[:100]) + '%'
+            where += " AND (f.name LIKE %s ESCAPE '!' OR f.code LIKE %s ESCAPE '!')"
+            params += [pattern, pattern]
+        page, size = page_number(), 50
+        total = query('SELECT COUNT(*) AS n FROM d506svc_facilities f WHERE ' + where, params, one=True)['n']
+        rows = query('SELECT f.code,f.name,f.facility_type,f.district_id,f.is_active,d.name AS district_name '
+                     'FROM d506svc_facilities f LEFT JOIN d506svc_districts d ON d.id=f.district_id '
+                     'WHERE ' + where + ' ORDER BY d.name,f.name,f.code LIMIT %s OFFSET %s', params + [size, (page-1)*size])
+        types = query('SELECT DISTINCT facility_type FROM d506svc_facilities ORDER BY facility_type')
+        return response({'facilities': rows, 'page': page, 'page_size': size, 'total': total,
+                         'types': [row['facility_type'] for row in types if row['facility_type']]})
+
+    @app.post('/api/staff/facilities')
+    @roles_required('admin')
+    def facility_create():
+        data = payload()
+        code = text(data.get('code'), 'รหัสหน่วยบริการ', 20).upper()
+        if not re.fullmatch(r'[A-Z0-9]+', code):
+            raise ApiError('รหัสหน่วยบริการใช้ได้เฉพาะตัวเลขและตัวอักษรภาษาอังกฤษ')
+        fields = facility_fields(data)
+        with transaction() as (_, cursor):
+            require_district(cursor, fields['district_id'])
+            cursor.execute('SELECT code FROM d506svc_facilities WHERE code=%s FOR UPDATE', (code,))
+            if cursor.fetchone():
+                raise ApiError('มีรหัสหน่วยบริการนี้อยู่แล้ว', 409)
+            cursor.execute('INSERT INTO d506svc_facilities (code,name,facility_type,district_id,is_active) '
+                           'VALUES (%s,%s,%s,%s,%s)', (code, *fields.values()))
+        audit('facility_create', code)
+        return response({'code': code}, 201)
+
+    @app.put('/api/staff/facilities/<code>')
+    @roles_required('admin')
+    def facility_update(code):
+        fields = facility_fields(payload())
+        with transaction() as (_, cursor):
+            row = lock_row(cursor, 'd506svc_facilities', 'code', code, 'ไม่พบหน่วยบริการนี้')
+            require_district(cursor, fields['district_id'])
+            cursor.execute('UPDATE d506svc_facilities SET name=%s,facility_type=%s,district_id=%s,is_active=%s WHERE code=%s',
+                           (*fields.values(), row['code']))
+        audit('facility_update', row['code'])
+        return response({'code': row['code']})
+
+    @app.delete('/api/staff/facilities/<code>')
+    @roles_required('admin')
+    def facility_delete(code):
+        with transaction() as (_, cursor):
+            row = lock_row(cursor, 'd506svc_facilities', 'code', code, 'ไม่พบหน่วยบริการนี้')
+            cursor.execute('SELECT id FROM d506svc_requests WHERE facility_code=%s LIMIT 1', (row['code'],))
+            if cursor.fetchone():
+                raise ApiError('หน่วยบริการนี้มีคำขออยู่ จึงลบไม่ได้ ให้ปิดการใช้งานแทน', 409)
+            cursor.execute('DELETE FROM d506svc_facilities WHERE code=%s', (row['code'],))
+        audit('facility_delete', row['code'])
+        return response({'deleted': row['code']})
+
+    def staff_fields(data):
+        fields = {'display_name': text(data.get('display_name'), 'ชื่อที่แสดง', 150),
+                  'email': valid_email(text(data.get('email'), 'อีเมล', 254).lower()),
+                  'role': data.get('role'), 'is_active': int(boolean(data.get('is_active'), 'สถานะการใช้งาน'))}
+        if fields['role'] not in ROLES or not fields['email'].isascii():
+            raise ApiError('กรุณาตรวจสอบอีเมลและบทบาท')
+        return fields
+
+    def new_password(value):
+        if not isinstance(value, str) or not 12 <= len(value) <= 128:
+            raise ApiError('รหัสผ่านต้องยาว 12–128 ตัวอักษร')
+        return password_hash(value)
+
+    def require_active_admin(cursor):
+        # Locks all admins, so two admins cannot remove each other at the same moment.
+        cursor.execute("SELECT id FROM d506svc_staff WHERE role='admin' AND is_active=1 ORDER BY id FOR UPDATE")
+        if current_staff()['id'] not in [row['id'] for row in cursor.fetchall()]:
+            raise ApiError('บัญชีนี้ไม่มีสิทธิ์จัดการข้อมูลส่วนนี้', 403)
+
+    def require_unused_email(cursor, email, staff_id=0):
+        cursor.execute('SELECT id FROM d506svc_staff WHERE email=%s AND id<>%s', (email, staff_id))
+        if cursor.fetchone():
+            raise ApiError('มีบัญชีที่ใช้อีเมลนี้อยู่แล้ว', 409)
+
+    @app.get('/api/staff/accounts')
+    @roles_required('admin')
+    def account_list():
+        return response({'accounts': query('SELECT id,display_name,email,role,is_active FROM d506svc_staff '
+                                           'ORDER BY is_active DESC,display_name,id')})
+
+    @app.post('/api/staff/accounts')
+    @roles_required('admin')
+    def account_create():
+        data = payload()
+        fields, encoded = staff_fields(data), new_password(data.get('password'))
+        with transaction() as (_, cursor):
+            require_active_admin(cursor)
+            require_unused_email(cursor, fields['email'])
+            cursor.execute('INSERT INTO d506svc_staff (display_name,email,role,is_active,password_hash) '
+                           'VALUES (%s,%s,%s,%s,%s)', (*fields.values(), encoded))
+            staff_id = cursor.lastrowid
+        audit('account_create', staff_id)
+        return response({'id': staff_id}, 201)
+
+    @app.put('/api/staff/accounts/<int:staff_id>')
+    @roles_required('admin')
+    def account_update(staff_id):
+        data = payload()
+        fields = staff_fields(data)
+        encoded = new_password(data['password']) if data.get('password') else None
+        own = staff_id == current_staff()['id']
+        if own and (fields['role'] != 'admin' or not fields['is_active']):
+            raise ApiError('เปลี่ยนบทบาทหรือปิดบัญชีของตัวเองไม่ได้ ให้ผู้ดูแลอีกคนทำแทน', 409)
+        with transaction() as (_, cursor):
+            require_active_admin(cursor)
+            lock_row(cursor, 'd506svc_staff', 'id', staff_id, 'ไม่พบบัญชีนี้')
+            require_unused_email(cursor, fields['email'], staff_id)
+            cursor.execute('UPDATE d506svc_staff SET display_name=%s,email=%s,role=%s,is_active=%s WHERE id=%s',
+                           (*fields.values(), staff_id))
+            if encoded:
+                cursor.execute('UPDATE d506svc_staff SET password_hash=%s WHERE id=%s', (encoded, staff_id))
+        if own and encoded:
+            session['password_stamp'] = password_stamp(encoded)
+        audit('account_update_password' if encoded else 'account_update', staff_id)
+        return response({'id': staff_id})
+
+    @app.delete('/api/staff/accounts/<int:staff_id>')
+    @roles_required('admin')
+    def account_delete(staff_id):
+        if staff_id == current_staff()['id']:
+            raise ApiError('ลบบัญชีของตัวเองไม่ได้', 409)
+        with transaction() as (_, cursor):
+            require_active_admin(cursor)
+            lock_row(cursor, 'd506svc_staff', 'id', staff_id, 'ไม่พบบัญชีนี้')
+            for sql in ('SELECT id FROM d506svc_request_history WHERE actor_staff_id=%s LIMIT 1',
+                        'SELECT id FROM d506svc_requests WHERE assigned_staff_id=%s LIMIT 1'):
+                cursor.execute(sql, (staff_id,))
+                if cursor.fetchone():
+                    raise ApiError('บัญชีนี้มีประวัติการทำงานอยู่ จึงลบไม่ได้ ให้ปิดการใช้งานแทน', 409)
+            cursor.execute('DELETE FROM d506svc_staff WHERE id=%s', (staff_id,))
+        audit('account_delete', staff_id)
+        return response({'deleted': staff_id})
 
     return app
