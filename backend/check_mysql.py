@@ -1,7 +1,8 @@
 """Verify the real schema and exercise the API in a transaction that is rolled back.
 
-Uses the configured database. All six D506 tables must be InnoDB. No DELETE,
-ALTER, migrations, or actual commits are performed. Auto-increment gaps are
+Uses the configured database. All six D506 tables must be InnoDB. No
+ALTER or migrations are performed, and nothing is committed. DELETE runs only
+on rows this check created itself. Auto-increment gaps are
 normal after rollback. A later manual submitted request is still needed to
 verify the committed browser workflow and the deployed HTTPS session.
 """
@@ -153,10 +154,54 @@ def exercise_workflow(connection, settings, facility, tag):
     print('PASS: logins / role access / workflow / history / deadlines / private tracking')
 
 
+
+def exercise_management(connection, settings, facility, tag):
+    """Edit and delete only rows created here, so missing UPDATE/DELETE grants show up before go-live."""
+    proxy = TransactionOnlyConnection(connection)
+    app = create_app({**copy.deepcopy(settings), 'https': False, 'trust_proxy': False}, lambda: proxy)
+    app.config.update(TESTING=True, RATE_LIMIT_ENABLED=False)
+    client = app.test_client()
+    password, email = secrets.token_urlsafe(32), tag + '-manager@example.invalid'
+    with connection.cursor() as cursor:
+        cursor.execute('INSERT INTO d506svc_staff (display_name,email,password_hash,role,is_active) VALUES (%s,%s,%s,%s,1)',
+                       ('D506 rollback test', email, password_hash(password), 'admin'))
+    token = client.get('/api/bootstrap').json['csrf_token']
+
+    def call(method, path, data, label):
+        result = client.open('/api' + path, method=method, json=data, headers={'X-CSRF-Token': token})
+        if result.status_code not in (200, 201):
+            raise RuntimeError('ตรวจไม่ผ่าน: ' + label + ' (' + str(result.status_code) + ')')
+        return result.json
+
+    token = call('POST', '/staff/login', {'email': email, 'password': password}, 'ล็อกอินผู้ดูแล')['csrf_token']
+    # The facility_type value is copied from a real row because the column may only accept known values.
+    kind = one(connection, 'SELECT facility_type FROM d506svc_facilities WHERE code=%s', (facility['code'],))['facility_type']
+    unit = {'name': tag, 'facility_type': kind, 'district_id': int(facility['district_id']), 'is_active': True}
+    code = 'ZT' + secrets.token_hex(3).upper()
+    call('POST', '/staff/facilities', {**unit, 'code': code}, 'เพิ่มหน่วยบริการ')
+    call('PUT', '/staff/facilities/' + code, {**unit, 'is_active': False}, 'แก้ไขหน่วยบริการ')
+    call('DELETE', '/staff/facilities/' + code, {}, 'ลบหน่วยบริการ')
+    person = {'display_name': 'D506 rollback test', 'email': tag + '-new@example.invalid', 'role': 'it', 'is_active': True}
+    account = '/staff/accounts/' + str(call('POST', '/staff/accounts', {**person, 'password': password}, 'เพิ่มบัญชี')['id'])
+    call('PUT', account, {**person, 'is_active': False}, 'แก้ไขบัญชี')
+    call('DELETE', account, {}, 'ลบบัญชี')
+    data = dict(district_id=int(facility['district_id']), facility_code=facility['code'], request_type='new_account',
+                first_name='ทดสอบระบบ', last_name='ข้อมูลสมมติ', citizen_id='1234567890121', position='ทดสอบ',
+                phone='0800000000', email=tag + '-edit@example.invalid', change_details='')
+    number = call('POST', '/requests', data, 'ยื่นคำขอ')['request_no']
+    path = '/staff/requests/' + str(one(connection, 'SELECT id FROM d506svc_requests WHERE request_no=%s', (number,))['id'])
+    stamp = call('GET', path, None, 'เปิดคำขอ')['request']['updated_at']
+    call('PUT', path, {**data, 'first_name': 'แก้ไขแล้ว', 'expected_updated_at': stamp}, 'แก้ไขคำขอ')
+    call('DELETE', path, {}, 'ลบคำขอ')
+    print('PASS: add / edit / delete for requests, facilities and staff accounts')
+
+
 def verify_cleanup(connection, tag):
     for table in ('d506svc_staff', 'd506svc_requests'):
         if one(connection, 'SELECT COUNT(*) AS n FROM ' + table + ' WHERE email LIKE %s', (tag + '%@example.invalid',))['n']:
             raise RuntimeError('ยังพบข้อมูลทดสอบหลัง rollback: ' + table)
+    if one(connection, 'SELECT COUNT(*) AS n FROM d506svc_facilities WHERE name=%s', (tag,))['n']:
+        raise RuntimeError('ยังพบหน่วยบริการทดสอบหลัง rollback')
     print('PASS: ROLLBACK verified; no test users or requests retained')
 
 
@@ -173,6 +218,7 @@ def main():
         conn.begin()
         exercised = True
         exercise_workflow(conn, cfg, facility, tag)
+        exercise_management(conn, cfg, facility, tag)
     finally:
         try:
             conn.rollback()
