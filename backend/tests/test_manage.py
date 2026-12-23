@@ -1,8 +1,12 @@
 """Edit/delete requests and manage facilities and staff accounts, using the SQLite adapter only."""
+import contextlib
+import io
 import unittest
+from unittest import mock
 
+import configure
 import test_service
-from test_service import TEST_PASSWORD
+from test_service import Connection, TEST_PASSWORD
 
 
 class ManageTests(test_service.ServiceTests):
@@ -130,6 +134,30 @@ class ManageTests(test_service.ServiceTests):
         client,csrf=self.other('province@example.com')
         self.assertEqual(self.change('prov','new',client,csrf).status_code,200)
         self.assertEqual(self.call('DELETE','/api/staff/accounts/2').status_code,409)
+
+
+    def reset(self,choice,*passwords):
+        conn=Connection(self.path,lambda:False)
+        try:
+            with mock.patch('builtins.input',return_value=choice),mock.patch('getpass.getpass',side_effect=passwords),contextlib.redirect_stdout(io.StringIO()) as shown:
+                configure.reset_password(conn)
+            return shown.getvalue()
+        finally:conn.close()
+
+    def test_forgotten_admin_password_reset_changes_only_the_chosen_account(self):
+        before={r['id']:r['password_hash'] for r in self.read('SELECT id,password_hash FROM d506svc_staff')}
+        new='Fresh-Password-789!'
+        for args in [('9',),('2',),('1','short'),('1',new,'Different-Password!')]:
+            with self.subTest(args=args[0]),self.assertRaises(ValueError):self.reset(*args)
+        self.reset('')
+        self.assertEqual(before,{r['id']:r['password_hash'] for r in self.read('SELECT id,password_hash FROM d506svc_staff')})
+        shown=self.reset('1',new,new)
+        self.assertIn('admin@example.com',shown)
+        self.assertNotIn('province@example.com',shown)
+        self.assertNotIn(new,shown)
+        after={r['id']:r['password_hash'] for r in self.read('SELECT id,password_hash FROM d506svc_staff')}
+        self.assertEqual([i for i in before if before[i]!=after[i]],[1])
+        self.assertEqual(self.post('/api/staff/login',{'email':'admin@example.com','password':new}).status_code,200)
 
 
 def load_tests(loader,tests,pattern):

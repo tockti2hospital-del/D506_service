@@ -32,6 +32,37 @@ def write_config(config):
     os.chmod(CONFIG, 0o600)
 
 
+def ask_password():
+    password = getpass.getpass('ตั้งรหัสผ่านเจ้าหน้าที่อย่างน้อย 12 ตัวอักษร (พิมพ์แล้วจะไม่แสดง): ')
+    if not 12 <= len(password) <= 128 or password != getpass.getpass('พิมพ์รหัสผ่านเดิมอีกครั้งเพื่อยืนยัน: '):
+        raise ValueError('รหัสผ่านไม่ตรงกัน หรือความยาวไม่อยู่ระหว่าง 12–128 ตัวอักษร ยังไม่ได้เปลี่ยนอะไร')
+    return password
+
+
+def reset_password(conn):
+    """For an admin who forgot the password: they pick their own account and type the new password here."""
+    with conn.cursor() as cursor:
+        cursor.execute("SELECT id,display_name,email FROM d506svc_staff WHERE role='admin' AND is_active=1 ORDER BY id")
+        accounts = cursor.fetchall()
+    if not accounts:
+        raise ValueError('ไม่พบบัญชีผู้ดูแลที่เปิดใช้งาน')
+    print('\nบัญชีผู้ดูแลในระบบ D506')
+    for number, row in enumerate(accounts, 1):
+        print(f"  {number}. {row['display_name']}  อีเมล: {row['email']}")
+    choice = ask('พิมพ์เลขหน้าบัญชีของคุณ (ถ้าไม่มีบัญชีของคุณ ให้กด Enter เพื่อออก)')
+    if not choice:
+        print('ออกแล้ว ยังไม่ได้เปลี่ยนอะไร')
+        return
+    if choice not in [str(number) for number in range(1, len(accounts) + 1)]:
+        raise ValueError('ไม่มีเลขนี้ในรายการ ยังไม่ได้เปลี่ยนอะไร')
+    account = accounts[int(choice) - 1]
+    encoded = password_hash(ask_password())
+    with conn.cursor() as cursor:
+        cursor.execute('UPDATE d506svc_staff SET password_hash=%s WHERE id=%s', (encoded, account['id']))
+    conn.commit()
+    print('ตั้งรหัสผ่านใหม่แล้ว เข้าสู่ระบบด้วยอีเมล ' + account['email'])
+
+
 def add_staff(conn):
     print('\nสร้างบัญชีเจ้าหน้าที่ (ไม่เกี่ยวกับบัญชี MySQL/SSH)')
     display = ask('ชื่อที่แสดง', 'ผู้ดูแล D506')
@@ -41,9 +72,7 @@ def add_staff(conn):
     role = ask('บทบาท province / it / admin', 'admin')
     if role not in ('province', 'it', 'admin') or not display or len(display)>150:
         raise ValueError('ชื่อหรือบทบาทไม่ถูกต้อง')
-    password = getpass.getpass('ตั้งรหัสผ่านเจ้าหน้าที่อย่างน้อย 12 ตัวอักษร: ')
-    if not 12 <= len(password) <= 128 or password != getpass.getpass('ยืนยันรหัสผ่าน: '):
-        raise ValueError('รหัสผ่านไม่ตรงกัน หรือความยาวไม่อยู่ระหว่าง 12–128 ตัวอักษร')
+    password = ask_password()
     with conn.cursor() as cursor:
         cursor.execute('SELECT id FROM d506svc_staff WHERE email=%s', (email,))
         if cursor.fetchone():
@@ -57,6 +86,7 @@ def add_staff(conn):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--add-staff', action='store_true')
+    parser.add_argument('--reset-password', action='store_true', help='Set a new password for an admin account; changes nothing else')
     parser.add_argument('--reset-connection', action='store_true')
     parser.add_argument('--https', action='store_true', help='Enable only after the administrator configures HTTPS reverse proxy')
     parser.add_argument('--api-url', help='Public HTTPS origin; use with --github --https')
@@ -73,6 +103,13 @@ def main():
     if args.port is not None and not 1024 <= args.port <= 65535:
         parser.error('--port must be between 1024 and 65535')
     os.umask(0o077)
+    if args.reset_password:
+        conn = mysql_connection(json.loads(CONFIG.read_text(encoding='utf-8')))
+        try:
+            reset_password(conn)
+        finally:
+            conn.close()
+        return
     cfg = json.loads(CONFIG.read_text(encoding='utf-8')) if CONFIG.is_file() else {'secret_key':secrets.token_hex(32),'https':False,'trust_proxy':False,'holidays':[],'port':8765}
     if args.port is not None:
         cfg['port'] = args.port
@@ -130,6 +167,9 @@ if __name__ == '__main__':
         main()
     except pymysql.MySQLError as error:
         print('ตรวจการเชื่อมต่อ/สิทธิ์ MySQL ไม่ผ่าน หมายเลข:',error.args[0])
+        sys.exit(1)
+    except (KeyboardInterrupt,EOFError):
+        print('\nยกเลิกแล้ว')
         sys.exit(1)
     except (ValueError,OSError) as error:
         print(str(error))
