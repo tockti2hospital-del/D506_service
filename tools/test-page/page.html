@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>หน้าเว็บทดสอบ</title>
+<style>
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f3f6f4;color:#17322a;font:18px/1.7 "Sarabun","Leelawadee UI",Tahoma,sans-serif}
+main{max-width:30rem;margin:1.5rem;padding:2rem;background:#fff;border:1px solid #cfdcd5;border-radius:12px}
+h1{margin:0 0 .5rem;font-size:1.7rem;line-height:1.4}
+p{margin:.5rem 0}
+button{margin-top:1rem;padding:.6rem 1.2rem;border:0;border-radius:8px;background:#17614a;color:#fff;font:inherit;cursor:pointer}
+</style>
+</head>
+<body>
+<main>
+<h1>หน้าเว็บทดสอบใช้งานได้แล้ว</h1>
+<p>ถ้าเห็นหน้านี้ แปลว่าวางไฟล์ขึ้นเว็บสำเร็จ</p>
+<p>เวลาในเครื่องของคุณ: <strong id="t">-</strong></p>
+<button id="b" type="button">กดทดสอบปุ่ม</button>
+<p id="r" role="status"></p>
+</main>
+<script>
+var n=0,t=document.getElementById('t');
+function tick(){t.textContent=new Date().toLocaleString('th-TH');}
+tick();setInterval(tick,1000);
+document.getElementById('b').onclick=function(){document.getElementById('r').textContent='ปุ่มทำงานแล้ว '+(++n)+' ครั้ง';};
+</script>
+<!-- d506-test-page-1 -->
+</body>
+</html>
