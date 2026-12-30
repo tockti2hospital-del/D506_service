@@ -1,7 +1,7 @@
 # D506 API
 
 JSON UTF-8 เวลาในฐาน/API เป็น UTC หน้าเว็บแสดง Asia/Bangkok
-ใช้ 6 ตารางเดิม d506svc_districts/facilities/staff/requests/request_history/settings โค้ดไม่สร้าง/ลบตาราง ไม่ใช้สิทธิ์ REFERENCES
+ใช้ 6 ตารางเดิม d506svc_districts/facilities/staff/requests/request_history/settings โค้ดไม่สร้าง/ลบตาราง แต่ลบแถวข้อมูลได้ บัญชี MySQL จึงต้องมีสิทธิ์ SELECT/INSERT/UPDATE/DELETE ไม่ใช้สิทธิ์ REFERENCES
 
 ## ผู้ยื่นจาก GitHub Pages
 
@@ -34,6 +34,15 @@ API ตรวจหน่วยตรงอำเภอ/active, เลขบั�
 | GET | `/api/staff/requests/{id}` | รายละเอียด เลขบัตรปิดบางส่วน ประวัติ และ actions |
 | POST | `/api/staff/requests/{id}/identity` | เปิดเลขบัตรเต็ม พร้อมบันทึก internal audit |
 | POST | `/api/staff/requests/{id}/status` | เปลี่ยนสถานะและเขียนประวัติใน transaction เดียว |
+| PUT | `/api/staff/requests/{id}` | แก้ข้อมูลคำขอ (จังหวัดเฉพาะที่ยังไม่ปิด, admin ทุกคำขอ) ส่ง expected_updated_at และเว้น citizen_id ว่างได้ถ้าไม่เปลี่ยน |
+| DELETE | `/api/staff/requests/{id}` | ลบคำขอพร้อมประวัติถาวร (admin) |
+| GET, POST | `/api/staff/facilities` | ค้นหาด้วย q/district_id/page และเพิ่มหน่วยบริการ (admin) |
+| PUT, DELETE | `/api/staff/facilities/{code}` | แก้ไข/ลบ รหัสเปลี่ยนไม่ได้ หน่วยที่มีคำขอลบไม่ได้ (admin) |
+| GET, POST | `/api/staff/accounts` | รายการและเพิ่มบัญชีเจ้าหน้าที่ (admin) |
+| PUT, DELETE | `/api/staff/accounts/{id}` | แก้ไข/ตั้งรหัสใหม่/ลบ บัญชีที่มีประวัติลบไม่ได้ (admin) |
+
+การแก้คำขอบันทึกชื่อช่องที่แก้ในประวัติภายใน ส่วนการลบคำขอและการจัดการหน่วยบริการ/บัญชีบันทึกเป็นบรรทัด `audit` ใน service log พร้อมรหัสเจ้าหน้าที่
+การตั้งรหัสผ่านใหม่ทำให้ session เดิมของบัญชีนั้นหมดอายุ
 
 status body: `{"expected_status":"new","status":"prov","note":"เริ่มตรวจสอบ","visibility":"applicant"}`
 visibility เป็น applicant/internal ถ้า expected_status ไม่ตรงฐานตอบ 409 ให้โหลดรายการใหม่

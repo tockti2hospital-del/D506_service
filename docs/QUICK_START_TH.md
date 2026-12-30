@@ -107,6 +107,8 @@ cd ~/d506-service-test/D506_service-main/backend
 .venv/bin/python configure.py --add-staff
 ```
 
+ผู้ดูแลที่ลืมรหัสผ่านหน้าเว็บ รัน `.venv/bin/python configure.py --reset-password` แล้วเลือกบัญชีของตัวเองและพิมพ์รหัสใหม่ ส่วนเจ้าหน้าที่คนอื่นให้ผู้ดูแลตั้งรหัสใหม่ในหน้าเว็บ
+
 เพิ่มเจ้าหน้าที่เลือก role `province`, `it` หรือ `admin`
 `manage.py` เป็นกระบวนการทดลองแบบ background ยังไม่เริ่มอัตโนมัติหลัง reboot
 ถ้าพอร์ต 8765 มีผู้ใช้อยู่ ให้เปลี่ยนด้วย `.venv/bin/python configure.py --port 18766` แล้วแก้ปลายทาง tunnel ให้ตรงกัน ไม่หยุดโปรเซสของงานอื่น

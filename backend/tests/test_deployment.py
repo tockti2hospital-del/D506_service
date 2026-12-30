@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from check_mysql import exercise_workflow, verify_cleanup
+from check_mysql import exercise_management, exercise_workflow, verify_cleanup
 from test_service import Connection, DDL
 
 
@@ -48,6 +48,18 @@ class DeploymentCheckTests(unittest.TestCase):
 
     def test_successful_real_routes_stay_uncommitted_and_cleanup_keeps_existing_data(self):
         self.run_checker()
+
+    def test_management_check_is_rolled_back(self):
+        conn = Connection(self.path, lambda: False)
+        conn.conn.execute('BEGIN')
+        with contextlib.redirect_stdout(io.StringIO()):
+            exercise_management(conn, {'secret_key':'test-only-secret-'*4}, {'code':'00123','district_id':1}, self.tag)
+            conn.rollback()
+            verify_cleanup(conn, self.tag)
+        conn.close()
+        with sqlite3.connect(self.path) as other:
+            self.assertEqual(other.execute('SELECT code FROM d506svc_facilities').fetchall(), [('00123',)])
+            self.assertEqual(other.execute('SELECT id FROM d506svc_staff').fetchall(), [(1,)])
 
     def test_failed_history_write_rolls_back_checker_fixtures(self):
         with self.assertRaisesRegex(RuntimeError, 'บันทึกคำขอจริงและประวัติผ่าน API'):
